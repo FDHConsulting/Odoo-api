@@ -1,0 +1,998 @@
+"""
+🌿 Odoo API - FastAPI Microservice (Users, Tasks, Projects, CRM)
+Integrates with Odoo 18.0 To-Do Module via XML-RPC
+Authentication: Simple API Key from environment variables
+
+No external dependencies (UserManager, DatabaseManager) - Docker friendly!
+"""
+
+import os
+import logging
+import xmlrpc.client
+from typing import List, Optional
+from datetime import datetime
+
+from fastapi import FastAPI, HTTPException, Header, Query
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel, Field
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
+
+# ============================================================================
+# Configuration & Logging
+# ============================================================================
+
+log_level = os.getenv("LOG_LEVEL", "INFO")
+logging.basicConfig(
+    level=getattr(logging, log_level),
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
+)
+logger = logging.getLogger(__name__)
+
+# Odoo connection settings
+ODOO_URL = os.getenv("ODOO_URL", "http://localhost:8069")
+ODOO_DB = os.getenv("ODOO_DB", "odoo")
+ODOO_ADMIN_PASSWORD = os.getenv("ODOO_ADMIN_PASSWORD", "admin")
+
+# API Keys for authentication (simple env-based auth)
+# Format: comma-separated key:user:password triplets
+# ODOO_API_KEYS="key1:admin:password1,key2:francis@dehertogh.org:apikey2"
+API_KEYS = {}
+
+# Odoo API keys for XML-RPC authentication (different from external API keys!)
+ODOO_ADMIN_API_KEY = os.getenv("ODOO_ADMIN_API_KEY", "")
+ODOO_FRANCIS_API_KEY = os.getenv("ODOO_FRANCIS_API_KEY", "")
+
+# Parse API keys from environment
+def load_api_keys():
+    """Load API keys from environment variables"""
+    global API_KEYS
+    
+    # Method 1: ODOO_APP_KEY (external API key) maps to admin with Odoo API key
+    app_key = os.getenv("ODOO_APP_KEY")
+    if app_key and ODOO_ADMIN_API_KEY:
+        API_KEYS[app_key] = {
+            "user": "admin",
+            "password": ODOO_ADMIN_API_KEY,  # Use Odoo API key for XML-RPC auth
+            "email": "admin"
+        }
+        logger.info(f"✅ Loaded ODOO_APP_KEY → admin (Odoo API key)")
+    
+    # Method 2: Francis external key maps to francis with Odoo API key
+    francis_ext_key = os.getenv("ODOO_FRANCIS_API_KEY")  
+    if francis_ext_key:
+        API_KEYS[francis_ext_key] = {
+            "user": "francis@dehertogh.org",
+            "password": francis_ext_key,  # Francis's key is both external AND Odoo key
+            "email": "francis@dehertogh.org"
+        }
+        logger.info(f"✅ Loaded ODOO_FRANCIS_API_KEY → francis")
+    
+    # Method 3: Admin external key  
+    admin_ext_key = os.getenv("ODOO_ADMIN_API_KEY")
+    if admin_ext_key:
+        API_KEYS[admin_ext_key] = {
+            "user": "admin",
+            "password": admin_ext_key,  # Admin's Odoo API key
+            "email": "admin"
+        }
+        logger.info(f"✅ Loaded ODOO_ADMIN_API_KEY → admin")
+    
+    logger.info(f"📋 Total API keys loaded: {len(API_KEYS)}")
+
+load_api_keys()
+
+# ============================================================================
+# Pydantic Models
+# ============================================================================
+
+class TaskCreate(BaseModel):
+    """Create a new To-Do task"""
+    name: str = Field(..., min_length=1, max_length=255)
+    description: Optional[str] = Field(None, max_length=2048)
+    priority: Optional[str] = Field("0", description="0=Normal, 1=Important, 2=Very Important")
+    assigned_to: Optional[int] = Field(None, description="User ID to assign task to")
+
+class TaskUpdate(BaseModel):
+    """Update an existing To-Do task"""
+    name: Optional[str] = Field(None, min_length=1, max_length=255)
+    description: Optional[str] = None
+    priority: Optional[str] = None
+    assigned_to: Optional[int] = None
+    state: Optional[str] = Field(None, description="01_in_progress, 1_done, etc.")
+
+class TaskResponse(BaseModel):
+    """To-Do task response"""
+    id: int
+    name: str
+    description: Optional[str] = None
+    priority: str = "0"
+    state: Optional[str] = None
+    assigned_to: Optional[int] = None
+    assigned_users: Optional[list] = None
+    created_date: Optional[str] = None
+    project_id: Optional[list] = None  # Can be False in Odoo, handled in endpoint
+    is_closed: Optional[bool] = None
+    is_todo: Optional[bool] = None
+    
+    class Config:
+        # Allow False to be converted to None for project_id
+        from_attributes = True
+
+# ============================================================================
+# FastAPI App
+# ============================================================================
+
+app = FastAPI(
+    title="Odoo API",
+    description="""
+🌿 FastAPI microservice for Odoo 18.0 To-Do module integration.
+
+## Authentication
+All endpoints require Bearer token:
+```
+Authorization: Bearer YOUR_API_KEY
+```
+
+## User IDs
+- admin (ID: 2) - Mitchell Admin
+- francis@dehertogh.org (ID: 8) - Francis De Hertogh
+""",
+    version="2.1.0",
+    contact={"name": "Francis De Hertogh", "email": "francis@dehertogh.org"},
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+# ============================================================================
+# Authentication & Connection
+# ============================================================================
+
+def verify_api_key(authorization: str = None) -> dict:
+    """Verify API Key and return user credentials"""
+    if not authorization:
+        raise HTTPException(status_code=401, detail="Authorization header missing")
+    
+    parts = authorization.split()
+    if len(parts) != 2 or parts[0].lower() != "bearer":
+        raise HTTPException(status_code=401, detail="Invalid format. Use: Bearer <api_key>")
+    
+    api_key = parts[1]
+    
+    if api_key not in API_KEYS:
+        logger.warning(f"❌ Invalid API key attempted: {api_key[:8]}...")
+        raise HTTPException(status_code=401, detail="Invalid API key")
+    
+    logger.info(f"✅ Valid API key for: {API_KEYS[api_key]['email']}")
+    return API_KEYS[api_key]
+
+
+def get_odoo_connection(credentials: dict) -> tuple:
+    """
+    Establish connection to Odoo via XML-RPC.
+    Returns: (models_proxy, uid, password)
+    """
+    try:
+        common = xmlrpc.client.ServerProxy(f'{ODOO_URL}/xmlrpc/2/common')
+        models = xmlrpc.client.ServerProxy(f'{ODOO_URL}/xmlrpc/2/object')
+        
+        # Authenticate
+        uid = common.authenticate(ODOO_DB, credentials['user'], credentials['password'], {})
+        
+        if not uid:
+            raise HTTPException(
+                status_code=401,
+                detail=f"Odoo authentication failed for {credentials['user']}"
+            )
+        
+        logger.info(f"✅ Odoo auth OK: {credentials['user']} (UID: {uid})")
+        return models, uid, credentials['password']
+    
+    except xmlrpc.client.Fault as e:
+        logger.error(f"❌ Odoo RPC Error: {e}")
+        raise HTTPException(status_code=503, detail=f"Odoo error: {e.faultString}")
+    except Exception as e:
+        logger.error(f"❌ Connection error: {e}")
+        raise HTTPException(status_code=503, detail=f"Failed to connect to Odoo: {str(e)}")
+
+# ============================================================================
+# Helper: Odoo value sanitization (False → None)
+# ============================================================================
+
+def odoo_str(value) -> Optional[str]:
+    """Convert Odoo value to string or None (handles False)"""
+    if value is False or value is None:
+        return None
+    return str(value) if value else None
+
+def odoo_list(value) -> Optional[list]:
+    """Convert Odoo value to list or None (handles False)"""
+    if value is False or value is None:
+        return None
+    return value if isinstance(value, list) else None
+
+def odoo_bool(value) -> bool:
+    """Convert Odoo value to bool"""
+    return bool(value) if value is not False else False
+
+def odoo_float(value) -> Optional[float]:
+    """Convert Odoo value to float or None"""
+    if value is False or value is None:
+        return None
+    return float(value) if value else None
+
+# ============================================================================
+# Helper: Fetch user details
+# ============================================================================
+
+def fetch_user_details(models, uid, password, user_ids: list) -> dict:
+    """Fetch user details for given IDs"""
+    if not user_ids:
+        return {}
+    try:
+        users = models.execute_kw(
+            ODOO_DB, uid, password,
+            'res.users', 'read',
+            [user_ids],
+            {'fields': ['id', 'login', 'name']}
+        )
+        return {u['id']: u for u in users}
+    except Exception as e:
+        logger.warning(f"⚠️ Could not fetch user details: {e}")
+        return {}
+
+# ============================================================================
+# API Endpoints
+# ============================================================================
+
+@app.get("/health", tags=["Health"])
+async def health_check():
+    """Health check"""
+    return {
+        "status": "healthy",
+        "service": "Odoo API",
+        "timestamp": datetime.now().isoformat(),
+        "odoo_url": ODOO_URL
+    }
+
+
+@app.get("/todos/", response_model=List[TaskResponse], tags=["Tasks"])
+async def list_todos(
+    limit: int = Query(50, ge=1, le=1000),
+    offset: int = Query(0, ge=0),
+    authorization: str = Header(None)
+):
+    """📋 List all To-Do tasks"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    try:
+        task_ids = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'search', [[]],
+            {'limit': limit, 'offset': offset}
+        )
+        
+        if not task_ids:
+            return []
+        
+        tasks = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'read', [task_ids],
+            {'fields': ['name', 'description', 'priority', 'create_date', 'state', 'user_ids', 'project_id', 'is_closed']}
+        )
+        
+        # Fetch user details
+        all_user_ids = set()
+        for t in tasks:
+            all_user_ids.update(t.get('user_ids', []))
+        user_map = fetch_user_details(models, uid, password, list(all_user_ids))
+        
+        return [
+            TaskResponse(
+                id=t['id'],
+                name=t.get('name', ''),
+                description=str(t.get('description', '') or ''),
+                priority=t.get('priority', '0'),
+                state=t.get('state', ''),
+                assigned_to=t.get('user_ids', [None])[0] if t.get('user_ids') else None,
+                assigned_users=[user_map.get(uid) for uid in t.get('user_ids', []) if uid in user_map],
+                created_date=t.get('create_date', ''),
+                project_id=t.get('project_id') if isinstance(t.get('project_id'), list) else None,
+                is_closed=t.get('is_closed'),
+                is_todo=t.get('project_id') is False,
+            )
+            for t in tasks
+        ]
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=500, detail=f"Odoo error: {e.faultString}")
+
+
+@app.get("/todos/search", tags=["Tasks"])
+async def search_todos(
+    name: Optional[str] = Query(None, description="Search by name (LIKE)"),
+    user_login: Optional[str] = Query(None, description="Filter by user login"),
+    user_name: Optional[str] = Query(None, description="Filter by user name"),
+    state: Optional[str] = Query(None, description="Filter by state"),
+    limit: int = Query(50, ge=1, le=1000),
+    authorization: str = Header(None)
+):
+    """🔍 Search tasks with filters"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    try:
+        # Build domain
+        domain = []
+        
+        if name:
+            domain.append(('name', 'ilike', name))
+        if state:
+            domain.append(('state', '=', state))
+        
+        # User filter (requires sub-query)
+        if user_login or user_name:
+            user_domain = []
+            if user_login:
+                user_domain.append(('login', 'ilike', user_login))
+            if user_name:
+                user_domain.append(('name', 'ilike', user_name))
+            
+            user_ids = models.execute_kw(
+                ODOO_DB, uid, password,
+                'res.users', 'search', [user_domain]
+            )
+            if user_ids:
+                domain.append(('user_ids', 'in', user_ids))
+            else:
+                return []  # No matching users
+        
+        task_ids = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'search', [domain],
+            {'limit': limit, 'order': 'create_date desc'}
+        )
+        
+        if not task_ids:
+            return []
+        
+        tasks = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'read', [task_ids],
+            {'fields': ['name', 'description', 'priority', 'create_date', 'state', 'user_ids', 'project_id', 'is_closed']}
+        )
+        
+        # Fetch user details
+        all_user_ids = set()
+        for t in tasks:
+            all_user_ids.update(t.get('user_ids', []))
+        user_map = fetch_user_details(models, uid, password, list(all_user_ids))
+        
+        return [
+            {
+                "id": t['id'],
+                "name": t.get('name', ''),
+                "description": str(t.get('description', '') or ''),
+                "priority": t.get('priority', '0'),
+                "state": t.get('state', ''),
+                "assigned_to": t.get('user_ids', [None])[0] if t.get('user_ids') else None,
+                "assigned_users": [user_map.get(uid) for uid in t.get('user_ids', []) if uid in user_map],
+                "created_date": t.get('create_date', ''),
+                "project_id": t.get('project_id'),
+                "is_closed": t.get('is_closed'),
+                "is_todo": t.get('project_id') is False,
+            }
+            for t in tasks
+        ]
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=500, detail=f"Odoo error: {e.faultString}")
+
+
+@app.get("/todos/{task_id}", response_model=TaskResponse, tags=["Tasks"])
+async def get_todo(task_id: int, authorization: str = Header(None)):
+    """📄 Get a specific task"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    try:
+        tasks = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'read', [[task_id]],
+            {'fields': ['name', 'description', 'priority', 'create_date', 'state', 'user_ids', 'project_id', 'is_closed']}
+        )
+        
+        if not tasks:
+            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+        
+        t = tasks[0]
+        user_map = fetch_user_details(models, uid, password, t.get('user_ids', []))
+        
+        return TaskResponse(
+            id=t['id'],
+            name=t.get('name', ''),
+            description=str(t.get('description', '') or ''),
+            priority=t.get('priority', '0'),
+            state=t.get('state', ''),
+            assigned_to=t.get('user_ids', [None])[0] if t.get('user_ids') else None,
+            assigned_users=[user_map.get(uid) for uid in t.get('user_ids', []) if uid in user_map],
+            created_date=t.get('create_date', ''),
+            project_id=t.get('project_id') if isinstance(t.get('project_id'), list) else None,
+            is_closed=t.get('is_closed'),
+            is_todo=t.get('project_id') is False,
+        )
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=500, detail=f"Odoo error: {e.faultString}")
+
+
+@app.post("/todos/", response_model=TaskResponse, tags=["Tasks"])
+async def create_todo(task: TaskCreate, authorization: str = Header(None)):
+    """✅ Create a new task"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    try:
+        vals = {
+            'name': task.name,
+            'description': task.description or "",
+            'priority': task.priority or "0",
+        }
+        
+        if task.assigned_to:
+            vals['user_ids'] = [(6, 0, [task.assigned_to])]
+        
+        task_id = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'create', [vals]
+        )
+        
+        logger.info(f"✅ Task created: ID {task_id}")
+        
+        # Read back
+        tasks = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'read', [[task_id]],
+            {'fields': ['name', 'description', 'priority', 'create_date', 'state', 'user_ids']}
+        )
+        
+        t = tasks[0]
+        return TaskResponse(
+            id=t['id'],
+            name=t.get('name', ''),
+            description=str(t.get('description', '') or ''),
+            priority=t.get('priority', '0'),
+            state=t.get('state', ''),
+            assigned_to=t.get('user_ids', [None])[0] if t.get('user_ids') else None,
+            created_date=t.get('create_date', ''),
+        )
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+@app.put("/todos/{task_id}", response_model=TaskResponse, tags=["Tasks"])
+async def update_todo(task_id: int, task: TaskUpdate, authorization: str = Header(None)):
+    """✏️ Update a task"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    try:
+        vals = {}
+        if task.name is not None:
+            vals['name'] = task.name
+        if task.description is not None:
+            vals['description'] = task.description
+        if task.priority is not None:
+            vals['priority'] = task.priority
+        if task.state is not None:
+            vals['state'] = task.state
+        if task.assigned_to is not None:
+            vals['user_ids'] = [(6, 0, [task.assigned_to])]
+        
+        if not vals:
+            raise HTTPException(status_code=400, detail="No fields to update")
+        
+        result = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'write', [[task_id], vals]
+        )
+        
+        if not result:
+            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+        
+        logger.info(f"✅ Task {task_id} updated")
+        
+        # Read back
+        tasks = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'read', [[task_id]],
+            {'fields': ['name', 'description', 'priority', 'create_date', 'state', 'user_ids', 'project_id', 'is_closed']}
+        )
+        
+        t = tasks[0]
+        return TaskResponse(
+            id=t['id'],
+            name=t.get('name', ''),
+            description=str(t.get('description', '') or ''),
+            priority=t.get('priority', '0'),
+            state=t.get('state', ''),
+            assigned_to=t.get('user_ids', [None])[0] if t.get('user_ids') else None,
+            created_date=t.get('create_date', ''),
+            project_id=t.get('project_id') if isinstance(t.get('project_id'), list) else None,
+            is_closed=t.get('is_closed'),
+            is_todo=t.get('project_id') is False,
+        )
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+@app.delete("/todos/{task_id}", tags=["Tasks"])
+async def delete_todo(task_id: int, authorization: str = Header(None)):
+    """🗑️ Delete a task"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    try:
+        result = models.execute_kw(
+            ODOO_DB, uid, password,
+            'project.task', 'unlink', [[task_id]]
+        )
+        
+        if not result:
+            raise HTTPException(status_code=404, detail=f"Task {task_id} not found")
+        
+        logger.info(f"✅ Task {task_id} deleted")
+        return {"success": True, "message": f"Task {task_id} deleted"}
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+# ============================================================================
+# CRM Leads endpoints
+# ============================================================================
+
+class LeadCreate(BaseModel):
+    """Create a new CRM Lead"""
+    name: str = Field(..., min_length=1, max_length=255, description="Lead name/opportunity title")
+    contact_name: Optional[str] = Field(None, description="Contact person name")
+    email: Optional[str] = Field(None, description="Email address")
+    phone: Optional[str] = Field(None, description="Phone number")
+    description: Optional[str] = Field(None, description="Notes/description")
+    expected_revenue: Optional[float] = Field(None, description="Expected revenue")
+    street: Optional[str] = Field(None, description="Street address")
+    city: Optional[str] = Field(None, description="City")
+    zip: Optional[str] = Field(None, description="Postal code")
+
+class LeadResponse(BaseModel):
+    """CRM Lead response"""
+    id: int
+    name: str
+    contact_name: Optional[str] = None
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    stage_id: Optional[list] = None
+    expected_revenue: Optional[float] = None
+    probability: Optional[float] = None
+    create_date: Optional[str] = None
+
+
+@app.post("/leads/", response_model=LeadResponse, tags=["Leads"])
+async def create_lead(lead: LeadCreate, authorization: str = Header(None)):
+    """
+    🎯 Create a new CRM Lead
+    
+    Creates an opportunity in Odoo CRM module.
+    """
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    vals = {
+        'name': lead.name,
+        'type': 'opportunity',  # or 'lead' for leads pipeline
+    }
+    
+    # Add optional fields
+    if lead.contact_name:
+        vals['contact_name'] = lead.contact_name
+    if lead.email:
+        vals['email_from'] = lead.email
+    if lead.phone:
+        vals['phone'] = lead.phone
+    if lead.description:
+        vals['description'] = lead.description
+    if lead.expected_revenue:
+        vals['expected_revenue'] = lead.expected_revenue
+    if lead.street:
+        vals['street'] = lead.street
+    if lead.city:
+        vals['city'] = lead.city
+    if lead.zip:
+        vals['zip'] = lead.zip
+    
+    try:
+        lead_id = models.execute_kw(
+            ODOO_DB, uid, password,
+            'crm.lead', 'create', [vals]
+        )
+        
+        # Read back created lead
+        leads = models.execute_kw(
+            ODOO_DB, uid, password,
+            'crm.lead', 'read', [[lead_id]],
+            {'fields': ['id', 'name', 'contact_name', 'email_from', 'phone', 
+                       'stage_id', 'expected_revenue', 'probability', 'create_date']}
+        )
+        
+        if leads:
+            l = leads[0]
+            logger.info(f"✅ Lead created: {lead_id} - {lead.name}")
+            return LeadResponse(
+                id=l['id'],
+                name=l['name'],
+                contact_name=odoo_str(l.get('contact_name')),
+                email=odoo_str(l.get('email_from')),
+                phone=odoo_str(l.get('phone')),
+                stage_id=l.get('stage_id') if isinstance(l.get('stage_id'), list) else None,
+                expected_revenue=odoo_float(l.get('expected_revenue')),
+                probability=odoo_float(l.get('probability')),
+                create_date=odoo_str(l.get('create_date')) or ''
+            )
+        
+        return LeadResponse(id=lead_id, name=lead.name)
+    
+    except xmlrpc.client.Fault as e:
+        logger.error(f"❌ Odoo error creating lead: {e.faultString}")
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+@app.get("/leads/", response_model=List[LeadResponse], tags=["Leads"])
+async def search_leads(
+    authorization: str = Header(None),
+    name: Optional[str] = Query(None, description="Search by name"),
+    limit: int = Query(20, le=100),
+):
+    """🔍 Search CRM Leads"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    domain = []
+    if name:
+        domain.append(('name', 'ilike', name))
+    
+    try:
+        leads = models.execute_kw(
+            ODOO_DB, uid, password,
+            'crm.lead', 'search_read', [domain],
+            {'fields': ['id', 'name', 'contact_name', 'email_from', 'phone',
+                       'stage_id', 'expected_revenue', 'probability', 'create_date'],
+             'limit': limit,
+             'order': 'create_date desc'}
+        )
+        
+        return [
+            LeadResponse(
+                id=l['id'],
+                name=l['name'],
+                contact_name=odoo_str(l.get('contact_name')),
+                email=odoo_str(l.get('email_from')),
+                phone=odoo_str(l.get('phone')),
+                stage_id=l.get('stage_id') if isinstance(l.get('stage_id'), list) else None,
+                expected_revenue=odoo_float(l.get('expected_revenue')),
+                probability=odoo_float(l.get('probability')),
+                create_date=odoo_str(l.get('create_date')) or ''
+            )
+            for l in leads
+        ]
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+# ============================================================================
+# Contacts (res.partner) endpoints
+# ============================================================================
+
+class ContactCreate(BaseModel):
+    """Create a new Contact"""
+    name: str = Field(..., min_length=1, max_length=255)
+    email: Optional[str] = Field(None, description="Email address")
+    phone: Optional[str] = Field(None, description="Phone number")
+    mobile: Optional[str] = Field(None, description="Mobile number")
+    street: Optional[str] = Field(None, description="Street address")
+    city: Optional[str] = Field(None, description="City")
+    zip: Optional[str] = Field(None, description="Postal code")
+    country_id: Optional[int] = Field(None, description="Country ID")
+    is_company: bool = Field(False, description="True if company, False if individual")
+    company_type: Optional[str] = Field("person", description="'person' or 'company'")
+    comment: Optional[str] = Field(None, description="Internal notes")
+
+class ContactResponse(BaseModel):
+    """Contact response"""
+    id: int
+    name: str
+    email: Optional[str] = None
+    phone: Optional[str] = None
+    mobile: Optional[str] = None
+    street: Optional[str] = None
+    city: Optional[str] = None
+    zip: Optional[str] = None
+    country_id: Optional[list] = None
+    is_company: bool = False
+    create_date: Optional[str] = None
+
+
+@app.post("/contacts/", response_model=ContactResponse, tags=["Contacts"])
+async def create_contact(contact: ContactCreate, authorization: str = Header(None)):
+    """
+    👤 Create a new Contact (res.partner)
+    
+    Creates a partner in Odoo - can be a person or company.
+    """
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    vals = {
+        'name': contact.name,
+        'is_company': contact.is_company,
+        'company_type': 'company' if contact.is_company else 'person',
+    }
+    
+    if contact.email:
+        vals['email'] = contact.email
+    if contact.phone:
+        vals['phone'] = contact.phone
+    if contact.mobile:
+        vals['mobile'] = contact.mobile
+    if contact.street:
+        vals['street'] = contact.street
+    if contact.city:
+        vals['city'] = contact.city
+    if contact.zip:
+        vals['zip'] = contact.zip
+    if contact.country_id:
+        vals['country_id'] = contact.country_id
+    if contact.comment:
+        vals['comment'] = contact.comment
+    
+    try:
+        partner_id = models.execute_kw(
+            ODOO_DB, uid, password,
+            'res.partner', 'create', [vals]
+        )
+        
+        partners = models.execute_kw(
+            ODOO_DB, uid, password,
+            'res.partner', 'read', [[partner_id]],
+            {'fields': ['id', 'name', 'email', 'phone', 'mobile', 'street', 
+                       'city', 'zip', 'country_id', 'is_company', 'create_date']}
+        )
+        
+        if partners:
+            p = partners[0]
+            logger.info(f"✅ Contact created: {partner_id} - {contact.name}")
+            return ContactResponse(
+                id=p['id'],
+                name=p['name'],
+                email=odoo_str(p.get('email')),
+                phone=odoo_str(p.get('phone')),
+                mobile=odoo_str(p.get('mobile')),
+                street=odoo_str(p.get('street')),
+                city=odoo_str(p.get('city')),
+                zip=odoo_str(p.get('zip')),
+                country_id=odoo_list(p.get('country_id')),
+                is_company=odoo_bool(p.get('is_company')),
+                create_date=odoo_str(p.get('create_date'))
+            )
+        
+        return ContactResponse(id=partner_id, name=contact.name)
+    
+    except xmlrpc.client.Fault as e:
+        logger.error(f"❌ Odoo error creating contact: {e.faultString}")
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+@app.get("/contacts/", response_model=List[ContactResponse], tags=["Contacts"])
+async def search_contacts(
+    authorization: str = Header(None),
+    name: Optional[str] = Query(None, description="Search by name"),
+    email: Optional[str] = Query(None, description="Search by email"),
+    is_company: Optional[bool] = Query(None, description="Filter by company/person"),
+    limit: int = Query(20, le=100),
+):
+    """🔍 Search Contacts"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    domain = []
+    if name:
+        domain.append(('name', 'ilike', name))
+    if email:
+        domain.append(('email', 'ilike', email))
+    if is_company is not None:
+        domain.append(('is_company', '=', is_company))
+    
+    try:
+        partners = models.execute_kw(
+            ODOO_DB, uid, password,
+            'res.partner', 'search_read', [domain],
+            {'fields': ['id', 'name', 'email', 'phone', 'mobile', 'street',
+                       'city', 'zip', 'country_id', 'is_company', 'create_date'],
+             'limit': limit,
+             'order': 'name asc'}
+        )
+        
+        return [
+            ContactResponse(
+                id=p['id'],
+                name=p['name'],
+                email=odoo_str(p.get('email')),
+                phone=odoo_str(p.get('phone')),
+                mobile=odoo_str(p.get('mobile')),
+                street=odoo_str(p.get('street')),
+                city=odoo_str(p.get('city')),
+                zip=odoo_str(p.get('zip')),
+                country_id=odoo_list(p.get('country_id')),
+                is_company=odoo_bool(p.get('is_company')),
+                create_date=odoo_str(p.get('create_date'))
+            )
+            for p in partners
+        ]
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+@app.get("/contacts/{partner_id}", response_model=ContactResponse, tags=["Contacts"])
+async def get_contact(partner_id: int, authorization: str = Header(None)):
+    """📋 Get a specific contact by ID"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    try:
+        partners = models.execute_kw(
+            ODOO_DB, uid, password,
+            'res.partner', 'read', [[partner_id]],
+            {'fields': ['id', 'name', 'email', 'phone', 'mobile', 'street',
+                       'city', 'zip', 'country_id', 'is_company', 'create_date']}
+        )
+        
+        if not partners:
+            raise HTTPException(status_code=404, detail=f"Contact {partner_id} not found")
+        
+        p = partners[0]
+        return ContactResponse(
+            id=p['id'],
+            name=p['name'],
+            email=odoo_str(p.get('email')),
+            phone=odoo_str(p.get('phone')),
+            mobile=odoo_str(p.get('mobile')),
+            street=odoo_str(p.get('street')),
+            city=odoo_str(p.get('city')),
+            zip=odoo_str(p.get('zip')),
+            country_id=odoo_list(p.get('country_id')),
+            is_company=odoo_bool(p.get('is_company')),
+            create_date=odoo_str(p.get('create_date'))
+        )
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+# ============================================================================
+# Users (res.users) endpoints
+# ============================================================================
+
+class UserResponse(BaseModel):
+    """User response"""
+    id: int
+    name: str
+    login: str
+    email: Optional[str] = None
+    active: bool = True
+    partner_id: Optional[list] = None
+
+
+@app.get("/users/", response_model=List[UserResponse], tags=["Users"])
+async def search_users(
+    authorization: str = Header(None),
+    name: Optional[str] = Query(None, description="Search by name"),
+    login: Optional[str] = Query(None, description="Search by login"),
+    active: bool = Query(True, description="Filter active users"),
+    limit: int = Query(20, le=100),
+):
+    """🔍 Search Odoo Users"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    domain = [('active', '=', active)]
+    if name:
+        domain.append(('name', 'ilike', name))
+    if login:
+        domain.append(('login', 'ilike', login))
+    
+    try:
+        users = models.execute_kw(
+            ODOO_DB, uid, password,
+            'res.users', 'search_read', [domain],
+            {'fields': ['id', 'name', 'login', 'email', 'active', 'partner_id'],
+             'limit': limit,
+             'order': 'name asc'}
+        )
+        
+        return [
+            UserResponse(
+                id=u['id'],
+                name=u['name'],
+                login=u['login'],
+                email=u.get('email'),
+                active=u.get('active', True),
+                partner_id=u.get('partner_id') if isinstance(u.get('partner_id'), list) else None
+            )
+            for u in users
+        ]
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+@app.get("/users/{user_id}", response_model=UserResponse, tags=["Users"])
+async def get_user(user_id: int, authorization: str = Header(None)):
+    """📋 Get a specific user by ID"""
+    creds = verify_api_key(authorization)
+    models, uid, password = get_odoo_connection(creds)
+    
+    try:
+        users = models.execute_kw(
+            ODOO_DB, uid, password,
+            'res.users', 'read', [[user_id]],
+            {'fields': ['id', 'name', 'login', 'email', 'active', 'partner_id']}
+        )
+        
+        if not users:
+            raise HTTPException(status_code=404, detail=f"User {user_id} not found")
+        
+        u = users[0]
+        return UserResponse(
+            id=u['id'],
+            name=u['name'],
+            login=u['login'],
+            email=u.get('email'),
+            active=u.get('active', True),
+            partner_id=u.get('partner_id') if isinstance(u.get('partner_id'), list) else None
+        )
+    except xmlrpc.client.Fault as e:
+        raise HTTPException(status_code=400, detail=f"Odoo error: {e.faultString}")
+
+
+# ============================================================================
+# Additional endpoints for OpenWebUI compatibility
+# ============================================================================
+
+@app.get("/test/todos", tags=["Test"])
+async def test_get_todos(limit: int = Query(5)):
+    """Test endpoint (no auth) - For OpenWebUI testing"""
+    try:
+        common = xmlrpc.client.ServerProxy(f'{ODOO_URL}/xmlrpc/2/common')
+        models = xmlrpc.client.ServerProxy(f'{ODOO_URL}/xmlrpc/2/object')
+        
+        uid = common.authenticate(ODOO_DB, "admin", ODOO_ADMIN_PASSWORD, {})
+        if not uid:
+            raise HTTPException(status_code=500, detail="Odoo auth failed")
+        
+        tasks = models.execute_kw(
+            ODOO_DB, uid, ODOO_ADMIN_PASSWORD,
+            'project.task', 'search_read', [[]],
+            {'fields': ['id', 'name', 'state', 'user_ids'], 'limit': limit}
+        )
+        
+        return tasks
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+if __name__ == "__main__":
+    import uvicorn
+    port = int(os.getenv("API_PORT", 8005))
+    uvicorn.run(app, host="0.0.0.0", port=port)
